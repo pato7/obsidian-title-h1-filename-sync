@@ -10,12 +10,16 @@ import {
   TFile,
 } from "obsidian";
 
+export type SaveSyncMaster = "h1" | "filename";
+
 interface TitleH1FilenameSyncSettings {
   disallowedChars: string;
   syncOnSave: boolean;
   syncFilename: boolean;
   syncTitle: boolean;
   showRenameNotice: boolean;
+  syncFromFilename: boolean;
+  saveSyncMaster: SaveSyncMaster;
 }
 
 const DEFAULT_SETTINGS: TitleH1FilenameSyncSettings = {
@@ -24,6 +28,8 @@ const DEFAULT_SETTINGS: TitleH1FilenameSyncSettings = {
   syncFilename: true,
   syncTitle: true,
   showRenameNotice: false,
+  syncFromFilename: false,
+  saveSyncMaster: "h1",
 };
 
 interface FileTitleState {
@@ -45,6 +51,96 @@ interface CommandsInternal {
 
 interface AppWithCommands extends App {
   commands: CommandsInternal;
+}
+
+
+function updateContentTitleAndH1(
+  content: string,
+  newTitle: string,
+  syncTitle: boolean
+): { newContent: string; changed: boolean } {
+  let lines = content.split(/\r?\n/);
+  let changed = false;
+
+  // 1. Handle Frontmatter title if syncTitle is enabled
+  if (syncTitle) {
+    if (lines[0]?.trim() === "---") {
+      let closingIndex = -1;
+      for (let i = 1; i < lines.length; i++) {
+        if (lines[i].trim() === "---") {
+          closingIndex = i;
+          break;
+        }
+      }
+
+      if (closingIndex !== -1) {
+        let titleLineIndex = -1;
+        for (let i = 1; i < closingIndex; i++) {
+          if (/^title:\s*/.test(lines[i])) {
+            titleLineIndex = i;
+            break;
+          }
+        }
+
+        if (titleLineIndex !== -1) {
+          const currentValMatch = lines[titleLineIndex].match(/^title:\s*(?:"([^"]*)"|'([^']*)'|(.*))$/);
+          const currentVal = (currentValMatch?.[1] || currentValMatch?.[2] || currentValMatch?.[3] || "").trim();
+          if (currentVal !== newTitle) {
+            lines[titleLineIndex] = `title: ${newTitle}`;
+            changed = true;
+          }
+        } else {
+          lines.splice(closingIndex, 0, `title: ${newTitle}`);
+          changed = true;
+        }
+      }
+    } else {
+      lines.unshift("---", `title: ${newTitle}`, "---");
+      changed = true;
+    }
+  }
+
+  // 2. Handle first H1 in body
+  let bodyStartIndex = 0;
+  if (lines[0]?.trim() === "---") {
+    for (let i = 1; i < lines.length; i++) {
+      if (lines[i].trim() === "---") {
+        bodyStartIndex = i + 1;
+        break;
+      }
+    }
+  }
+
+  let h1Index = -1;
+  for (let i = bodyStartIndex; i < lines.length; i++) {
+    if (lines[i].trimStart().startsWith("# ")) {
+      h1Index = i;
+      break;
+    }
+  }
+
+  if (h1Index !== -1) {
+    const match = lines[h1Index].match(/^(\s*)#\s/);
+    const prefix = match ? match[1] : "";
+    const expectedH1 = `${prefix}# ${newTitle}`;
+    if (lines[h1Index] !== expectedH1) {
+      lines[h1Index] = expectedH1;
+      changed = true;
+    }
+  } else {
+    if (bodyStartIndex === 0) {
+      if (lines.length === 1 && lines[0].trim() === "") {
+        lines[0] = `# ${newTitle}`;
+      } else {
+        lines.splice(0, 0, `# ${newTitle}`, "");
+      }
+    } else {
+      lines.splice(bodyStartIndex, 0, "", `# ${newTitle}`);
+    }
+    changed = true;
+  }
+
+  return { newContent: lines.join("\n"), changed };
 }
 
 export default class TitleH1FilenameSyncPlugin extends Plugin {
@@ -97,7 +193,7 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
 
     // Register rename and delete events to update our state cache
     this.registerEvent(
-      this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
+      this.app.vault.on("rename", async (file: TAbstractFile, oldPath: string) => {
         // Update lastKnownState map key
         if (this.lastKnownState.has(oldPath)) {
           const state = this.lastKnownState.get(oldPath) as FileTitleState;
@@ -115,6 +211,30 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
           const timeout = this.debounceTimeouts.get(oldPath) as number;
           this.debounceTimeouts.delete(oldPath);
           this.debounceTimeouts.set(file.path, timeout);
+        }
+
+        if (!(file instanceof TFile) || file.extension !== "md") {
+          return;
+        }
+
+        // If the rename was initiated by our own plugin, do not sync back from filename
+        if (this.syncingFiles.has(oldPath) || this.syncingFiles.has(file.path)) {
+          return;
+        }
+
+        // Check if basename actually changed (not just moved to another directory)
+        const normalizedOldPath = oldPath.replace(/\\/g, "/");
+        const oldFilename = normalizedOldPath.split("/").pop() || "";
+        const oldBasename = oldFilename.endsWith(".md") ? oldFilename.slice(0, -3) : oldFilename;
+        const newBasename = file.basename;
+
+        if (oldBasename === newBasename) {
+          return;
+        }
+
+        // If option is enabled, sync title and H1 from filename
+        if (this.settings?.syncFromFilename) {
+          await this.syncTitleAndH1FromFilename(file, newBasename, oldPath);
         }
       })
     );
@@ -336,6 +456,12 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
       }
     }
 
+    // When manually saving (force = true) with "filename" as master, sync H1 and title from filename
+    if (force && this.settings.saveSyncMaster === "filename" && !isUntitledFile) {
+      await this.syncTitleAndH1FromFilename(targetFile, targetFile.basename);
+      return;
+    }
+
     const lastKnown = this.lastKnownState.get(targetFile.path) || { title: "", h1: "" };
 
     // Check changes depending on settings
@@ -352,11 +478,11 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
     // Conditions to sync filename:
     // 1. Untitled note with expected name -> ALWAYS sync filename!
     // 2. Title or H1 changed -> sync filename!
-    // 3. User pressed Ctrl+S (force = true) -> sync filename!
+    // 3. User pressed Ctrl+S (force = true) and H1 is master -> sync filename!
     const shouldSyncFilename = this.settings.syncFilename && Boolean(expectedName) && (
       (isUntitledFile && filenameOutOfSync) ||
       ((titleChanged || h1Changed) && filenameOutOfSync) ||
-      (force && filenameOutOfSync)
+      (force && this.settings.saveSyncMaster !== "filename" && filenameOutOfSync)
     );
 
     // Conditions to sync title / H1:
@@ -419,6 +545,66 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
     }
   }
 
+  async syncTitleAndH1FromFilename(file: TFile, newTitle: string, oldPath?: string): Promise<void> {
+    if (this.syncingFiles.has(file.path)) return;
+
+    this.syncingFiles.add(file.path);
+
+    try {
+      let content = "";
+      const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+      const isEditorOpen = Boolean(
+        activeView &&
+        activeView.file &&
+        (activeView.file.path === file.path || (oldPath && activeView.file.path === oldPath)) &&
+        activeView.editor
+      );
+
+      if (isEditorOpen && activeView?.editor) {
+        content = activeView.editor.getValue();
+      }
+
+      if (!content) {
+        try {
+          content = await this.app.vault.read(file);
+        } catch (readErr) {
+          console.warn("Title H1 Filename Sync: vault.read retry in 200ms:", readErr);
+          await new Promise((res) => window.setTimeout(res, 200));
+          const fresh = this.app.vault.getAbstractFileByPath(file.path);
+          if (fresh instanceof TFile) {
+            content = await this.app.vault.read(fresh);
+          }
+        }
+      }
+
+      if (!content) return;
+
+      const { newContent, changed } = updateContentTitleAndH1(content, newTitle, this.settings.syncTitle);
+
+      if (changed) {
+        if (isEditorOpen && activeView?.editor) {
+          activeView.editor.setValue(newContent);
+        }
+        const fresh = this.app.vault.getAbstractFileByPath(file.path);
+        const target = fresh instanceof TFile ? fresh : file;
+        await this.app.vault.modify(target, newContent);
+      }
+
+      this.lastKnownState.set(file.path, {
+        title: this.settings.syncTitle ? newTitle : (this.lastKnownState.get(file.path)?.title || ""),
+        h1: newTitle,
+      });
+
+      if (changed) {
+        new Notice(`Updated note H1 and title to match filename "${newTitle}"`);
+      }
+    } catch (err) {
+      console.error("Title H1 Filename Sync: error updating title and H1 from filename:", err);
+    } finally {
+      this.syncingFiles.delete(file.path);
+    }
+  }
+
   async updateFrontMatterTitle(file: TFile, newTitle: string): Promise<void> {
     await this.app.fileManager.processFrontMatter(file, (frontmatter) => {
       if (newTitle) {
@@ -434,35 +620,53 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
     const lines = content.split("\n");
     const h1HeadingObj = fileCache?.headings?.find((h) => h.level === 1);
 
-    if (h1HeadingObj) {
-      const lineIndex = h1HeadingObj.position.start.line;
-      if (lineIndex < lines.length && lines[lineIndex].trimStart().startsWith("# ")) {
-        const match = lines[lineIndex].match(/^(\s*)#\s/);
-        const prefix = match ? match[1] : "";
-        lines[lineIndex] = `${prefix}# ${newTitle}`;
-      } else {
-        const foundIdx = lines.findIndex((l) => l.trimStart().startsWith("# "));
-        if (foundIdx !== -1) {
-          const match = lines[foundIdx].match(/^(\s*)#\s/);
-          const prefix = match ? match[1] : "";
-          lines[foundIdx] = `${prefix}# ${newTitle}`;
-        } else {
-          let insertLine = 0;
-          if (fileCache?.frontmatterPosition) {
-            insertLine = fileCache.frontmatterPosition.end.line + 1;
-          }
-          lines.splice(insertLine, 0, "", `# ${newTitle}`);
-        }
-      }
+    let h1LineIndex = -1;
+    if (
+      h1HeadingObj &&
+      h1HeadingObj.position.start.line < lines.length &&
+      lines[h1HeadingObj.position.start.line].trimStart().startsWith("# ")
+    ) {
+      h1LineIndex = h1HeadingObj.position.start.line;
     } else {
-      let insertLine = 0;
-      if (fileCache?.frontmatterPosition) {
-        insertLine = fileCache.frontmatterPosition.end.line + 1;
-      }
-      lines.splice(insertLine, 0, "", `# ${newTitle}`);
+      h1LineIndex = lines.findIndex((l) => l.trimStart().startsWith("# "));
     }
 
-    await this.app.vault.modify(file, lines.join("\n"));
+    if (h1LineIndex !== -1) {
+      const match = lines[h1LineIndex].match(/^(\s*)#\s/);
+      const prefix = match ? match[1] : "";
+      lines[h1LineIndex] = `${prefix}# ${newTitle}`;
+    } else {
+      let insertLine = 0;
+      if (lines[0]?.trim() === "---") {
+        const closingIdx = lines.slice(1).findIndex((l) => l.trim() === "---");
+        if (closingIdx !== -1) {
+          insertLine = closingIdx + 2;
+        }
+      } else if (fileCache?.frontmatterPosition) {
+        insertLine = fileCache.frontmatterPosition.end.line + 1;
+      }
+
+      if (insertLine === 0) {
+        if (lines.length === 1 && lines[0].trim() === "") {
+          lines[0] = `# ${newTitle}`;
+        } else {
+          lines.splice(0, 0, `# ${newTitle}`, "");
+        }
+      } else {
+        lines.splice(insertLine, 0, "", `# ${newTitle}`);
+      }
+    }
+
+    try {
+      await this.app.vault.modify(file, lines.join("\n"));
+    } catch (err) {
+      console.warn("Title H1 Filename Sync: modify failed, retrying in 200ms:", err);
+      await new Promise((res) => window.setTimeout(res, 200));
+      const freshFile = this.app.vault.getAbstractFileByPath(file.path);
+      if (freshFile instanceof TFile) {
+        await this.app.vault.modify(freshFile, lines.join("\n"));
+      }
+    }
   }
 
   async syncFilename(file: TFile, targetTitle: string, showNotice = false): Promise<void> {
@@ -493,6 +697,7 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
       }
 
       console.log(`Title H1 Filename Sync: renaming "${freshFile.path}" -> "${newPath}"`);
+      this.syncingFiles.add(newPath);
       try {
         await this.app.fileManager.renameFile(freshFile, newPath);
       } catch (renameErr) {
@@ -501,6 +706,10 @@ export default class TitleH1FilenameSyncPlugin extends Plugin {
         const retry = this.app.vault.getAbstractFileByPath(freshFile.path);
         const retryFile = retry instanceof TFile ? retry : freshFile;
         await this.app.fileManager.renameFile(retryFile, newPath);
+      } finally {
+        window.setTimeout(() => {
+          this.syncingFiles.delete(newPath);
+        }, 500);
       }
 
       if (showNotice) {
@@ -584,6 +793,16 @@ class TitleH1FilenameSyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName("Update title and H1 on filename change")
+      .setDesc("If enabled, renaming a file inside Obsidian will automatically update the note's H1 heading and frontmatter title to match the new filename.")
+      .addToggle((toggle) =>
+        toggle.setValue(this.plugin.settings.syncFromFilename).onChange(async (value) => {
+          this.plugin.settings.syncFromFilename = value;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
       .setName("Disallowed characters in filename")
       .setDesc("Enter all characters that should be stripped out of the note filename.")
       .addText((text) =>
@@ -604,6 +823,20 @@ class TitleH1FilenameSyncSettingTab extends PluginSettingTab {
           this.plugin.settings.syncOnSave = value;
           await this.plugin.saveSettings();
         })
+      );
+
+    new Setting(containerEl)
+      .setName("Save sync master (Ctrl+S)")
+      .setDesc('Determines which property is the master when pressing Ctrl+S or Cmd+S if headings and filename differ: "H1 / title" updates filename from H1; "filename" updates H1 and title from filename.')
+      .addDropdown((dropdown) =>
+        dropdown
+          .addOption("h1", "H1 / title")
+          .addOption("filename", "filename")
+          .setValue(this.plugin.settings.saveSyncMaster || "h1")
+          .onChange(async (value) => {
+            this.plugin.settings.saveSyncMaster = value as SaveSyncMaster;
+            await this.plugin.saveSettings();
+          })
       );
 
     new Setting(containerEl)
